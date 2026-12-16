@@ -1,0 +1,43 @@
+/*
+ * TARTARUS design tokens: the only place colour values are written down.
+ *
+ * Night mode is the `dark` class on <html>. The same classes also work on any
+ * element, which is how /styleguide shows both modes next to each other.
+ *
+ * Contrast rules (each pair is at least 4.5:1 in both modes):
+ *   - ink, ink-muted, crimson, maroon, gold and green are text colours.
+ *     Use them on paper or paper-raised.
+ *   - Those colours also work as fills. Put `paper` text on top.
+ *   - blossom and line are fills, not text colours. Put `ink` text on top.
+ */
+
+:root,
+.light {
+  color-scheme: light;
+
+  --paper: #faf5ea;
+  --paper-raised: #fffdf7;
+  --ink: #1c1714;
+  --ink-muted: #5c5249;
+  --line: #dccfb9;
+  --crimson: #b3152f;
+  --maroon: #6b1226;
+  --blossom: #f5c6d1;
+  --gold: #855a0c;
+  --green: #2f6842;
+}
+
+.dark {
+  color-scheme: dark;
+
+  --paper: #16110f;
+  --paper-raised: #221a17;
+  --ink: #f5ecdd;
+  --ink-muted: #b8a999;
+  --line: #43352f;
+  --crimson: #f27083;
+  --maroon: #d9909b;
+  --blossom: #74394c;
+  --gold: #dfb252;
+  --green: #86c294;
+}

@@ -4,8 +4,26 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Tartarus — Open-Source Steganalysis Toolkit</title>
+    <script>
+      // Runs before the first paint so the page never flashes the wrong theme.
+      // Keep the storage key in sync with src/hooks/useTheme.js.
+      (function () {
+        var saved = null;
+        try {
+          saved = localStorage.getItem('tartarus-theme');
+        } catch (error) {
+          // Storage is blocked: fall back to the system preference.
+        }
+        var isDark =
+          saved === 'dark' ||
+          (saved !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.toggle('dark', isDark);
+      })();
+    </script>
+    <!-- Linked here, not imported in main.jsx, so styles block the first paint in dev too. -->
+    <link rel="stylesheet" href="/src/styles/index.css" />
   </head>
-  <body class="bg-stone-50 text-stone-900 antialiased">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

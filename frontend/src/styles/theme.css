@@ -1,0 +1,29 @@
+/*
+ * Tailwind v4 theme. Each --color-* entry creates utilities such as
+ * `bg-paper`, `text-crimson` and `border-line`.
+ *
+ * `inline` makes a utility point at the token itself (var(--paper)), so it
+ * follows whichever mode is active and never needs a `dark:` variant.
+ */
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-paper-raised: var(--paper-raised);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-line: var(--line);
+  --color-crimson: var(--crimson);
+  --color-maroon: var(--maroon);
+  --color-blossom: var(--blossom);
+  --color-gold: var(--gold);
+  --color-green: var(--green);
+}
+
+@theme {
+  --font-display: "Shippori Mincho", "Hiragino Mincho ProN", "Yu Mincho", Georgia, "Times New Roman", serif;
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* `dark:` follows the class on <html>, not the operating system setting. */
+@custom-variant dark (&:where(.dark, .dark *));

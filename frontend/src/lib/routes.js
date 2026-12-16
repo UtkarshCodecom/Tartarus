@@ -5,6 +5,7 @@ export const ROUTES = {
   WIKI: '/wiki',
   WIKI_ARTICLE: '/wiki/:slug',
   CHEATSHEET: '/cheatsheet',
+  STYLEGUIDE: '/styleguide',
 };
 
 export const NAV_LINKS = [

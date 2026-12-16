@@ -5,11 +5,11 @@ export default function CheatsheetPage() {
 
   return (
     <section className="space-y-4">
-      <span className="inline-block rounded-full bg-stone-200 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-stone-700">
+      <span className="inline-block rounded-full bg-line px-3 py-1 text-xs font-semibold uppercase tracking-wide text-ink">
         Cheatsheet
       </span>
-      <h1 className="text-3xl font-bold tracking-tight text-stone-900">CTF Steganalysis Cheatsheet</h1>
-      <p className="max-w-2xl text-stone-600">
+      <h1>CTF Steganalysis Cheatsheet</h1>
+      <p className="max-w-2xl text-ink-muted">
         Placeholder for quick-reference commands, magic bytes, and common steganography checklists.
       </p>
     </section>

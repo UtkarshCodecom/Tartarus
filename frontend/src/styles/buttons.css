@@ -1,0 +1,31 @@
+/*
+ * Button styles. Combine `btn` with one variant, on a <button> or a <Link>:
+ *   <button type="button" className="btn btn-primary">Analyze</button>
+ */
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-md border border-transparent px-4 py-2 text-sm font-medium transition-colors;
+  }
+
+  .btn-primary {
+    @apply bg-crimson text-paper hover:bg-maroon;
+  }
+
+  .btn-secondary {
+    @apply bg-ink text-paper hover:bg-ink-muted;
+  }
+
+  .btn-outline {
+    @apply border-ink text-ink hover:bg-blossom;
+  }
+
+  .btn-ghost {
+    @apply text-ink hover:bg-blossom;
+  }
+
+  /* Solid colours instead of reduced opacity, so the label stays readable. */
+  .btn:disabled {
+    @apply cursor-not-allowed border-transparent bg-line text-ink-muted;
+  }
+}

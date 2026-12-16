@@ -7,6 +7,7 @@ import HistoryPage from './pages/HistoryPage';
 import WikiPage from './pages/WikiPage';
 import WikiArticlePage from './pages/WikiArticlePage';
 import CheatsheetPage from './pages/CheatsheetPage';
+import StyleguidePage from './pages/StyleguidePage';
 import NotFoundPage from './pages/NotFoundPage';
 
 export default function App() {
@@ -20,6 +21,7 @@ export default function App() {
           <Route path={ROUTES.WIKI} element={<WikiPage />} />
           <Route path={ROUTES.WIKI_ARTICLE} element={<WikiArticlePage />} />
           <Route path={ROUTES.CHEATSHEET} element={<CheatsheetPage />} />
+          <Route path={ROUTES.STYLEGUIDE} element={<StyleguidePage />} />
           <Route path="*" element={<NotFoundPage />} />
         </Route>
       </Routes>
