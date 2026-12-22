@@ -11,7 +11,7 @@ from PIL import Image
 from pydantic import SecretStr
 from pymongo.errors import PyMongoError
 
-from app.api.deps import get_submission_repository
+from app.api.deps import get_job_queue, get_submission_repository
 from app.config import settings
 from app.main import app
 from app.services.passwords import decrypt_password
@@ -19,9 +19,28 @@ from app.services.storage import safe_filename
 from app.services.upload_cleanup import reconcile_orphaned_uploads
 
 
+class FakeQueue:
+    """Stands in for the Redis queue and remembers what was queued."""
+
+    def __init__(self):
+        self.jobs = []
+        self.error = None
+
+    def enqueue(self, func, *args, **kwargs):
+        if self.error:
+            raise self.error
+        self.jobs.append((func, args, kwargs))
+
+
 class FakeRepository:
     def __init__(self):
         self.submissions = {}
+        self.queue = FakeQueue()
+        self.failed = {}
+
+    async def mark_failed(self, submission_id, error):
+        self.failed[submission_id] = error
+        return True
 
     async def find_by_fingerprint(self, sha256, options_hash):
         return self.submissions.get((sha256, options_hash))
@@ -49,11 +68,13 @@ def upload_client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "max_upload_size", 1024 * 1024)
 
     app.dependency_overrides[get_submission_repository] = lambda: repository
+    app.dependency_overrides[get_job_queue] = lambda: repository.queue
 
     try:
         yield TestClient(app), repository, tmp_path
     finally:
         app.dependency_overrides.pop(get_submission_repository, None)
+        app.dependency_overrides.pop(get_job_queue, None)
 
 
 def image_bytes(image_format="PNG"):
@@ -556,3 +577,40 @@ def test_lock_directory_failure_removes_staged_file(
     assert not list(directory.glob(".upload-*.tmp"))
     assert not list(directory.glob("*.bin"))
     assert not repository.submissions
+
+
+def test_upload_queues_one_analysis_job(upload_client):
+    client, repository, _ = upload_client
+
+    response = send_image(client, image_bytes())
+
+    assert response.status_code == 200
+    submission_id = response.json()["submission_id"]
+    assert len(repository.queue.jobs) == 1
+    func, args, _ = repository.queue.jobs[0]
+    assert func == "app.workers.jobs.analyze_submission"
+    assert args == (submission_id,)
+
+
+def test_duplicate_upload_is_not_queued_twice(upload_client):
+    client, repository, _ = upload_client
+    content = image_bytes()
+
+    first = send_image(client, content)
+    second = send_image(client, content)
+
+    assert first.json()["submission_id"] == second.json()["submission_id"]
+    assert len(repository.queue.jobs) == 1
+
+
+def test_upload_fails_cleanly_when_redis_is_down(upload_client):
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    client, repository, _ = upload_client
+    repository.queue.error = RedisConnectionError("redis is down")
+
+    response = send_image(client, image_bytes())
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Unable to queue analysis"
+    assert len(repository.failed) == 1

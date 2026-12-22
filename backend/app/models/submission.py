@@ -39,6 +39,8 @@ class Submission(BaseModel):
     mime: str = Field(pattern=r"^image/[a-z0-9][a-z0-9.+-]*$")
     size: int = Field(gt=0)
     status: SubmissionStatus = "queued"
+    progress: int = Field(default=0, ge=0, le=100)
+    error: str | None = Field(default=None, max_length=300)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: datetime
     options: dict[str, Any] = Field(default_factory=dict)

@@ -16,6 +16,11 @@ class Settings(BaseSettings):
 
     upload_password_key: SecretStr | None = None
 
+    redis_url: str = "redis://localhost:6379/0"
+    # Seconds one analyzer may run, and seconds the whole job may run.
+    analysis_tool_timeout: float = Field(default=60, gt=0)
+    analysis_job_timeout: int = Field(default=300, gt=0)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

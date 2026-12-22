@@ -1,15 +1,19 @@
 """Secure image upload endpoint."""
 
+import contextlib
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from filelock import AsyncFileLock
 from pymongo.errors import PyMongoError
+from redis.exceptions import RedisError
+from rq import Queue
 
-from app.api.deps import get_submission_repository
+from app.api.deps import get_job_queue, get_submission_repository
 from app.config import settings
 from app.db.repository import SubmissionRepository
 from app.models import Submission
@@ -21,6 +25,7 @@ from app.services.storage import (
     safe_filename,
     stage_image,
 )
+from app.workers.queue import enqueue_analysis
 
 router = APIRouter(tags=["uploads"])
 logger = logging.getLogger(__name__)
@@ -30,6 +35,7 @@ logger = logging.getLogger(__name__)
 async def upload_image(
     file: Annotated[UploadFile, File()],
     repository: Annotated[SubmissionRepository, Depends(get_submission_repository)],
+    queue: Annotated[Queue, Depends(get_job_queue)],
     password: Annotated[str | None, Form()] = None,
     deep: Annotated[bool, Form()] = False,
 ):
@@ -109,6 +115,20 @@ async def upload_image(
                 raise HTTPException(
                     status_code=503, detail="Unable to save submission"
                 ) from None
+
+            if existing.id == submission.id:
+                # A new submission. An existing one is already queued or done.
+                try:
+                    await run_in_threadpool(enqueue_analysis, existing.id, queue)
+                except RedisError:
+                    logger.exception("Could not queue submission %s", existing.id)
+                    with contextlib.suppress(PyMongoError):
+                        await repository.mark_failed(
+                            existing.id, "The analysis could not be queued"
+                        )
+                    raise HTTPException(
+                        status_code=503, detail="Unable to queue analysis"
+                    ) from None
 
             return {
                 "submission_id": existing.id,

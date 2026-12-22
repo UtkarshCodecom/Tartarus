@@ -71,6 +71,22 @@ class SubmissionRepository:
         )
         return result.modified_count == 1
 
+    async def set_progress(self, submission_id: str, progress: int) -> bool:
+        """Store how far the analysis is, from 0 to 100."""
+        result = await self._collection.update_one(
+            {"_id": submission_id},
+            {"$set": {"progress": max(0, min(100, progress))}},
+        )
+        return result.modified_count == 1
+
+    async def mark_failed(self, submission_id: str, error: str) -> bool:
+        """Mark the whole job as failed and keep a short reason."""
+        result = await self._collection.update_one(
+            {"_id": submission_id},
+            {"$set": {"status": "failed", "error": error[:300]}},
+        )
+        return result.modified_count == 1
+
 
 class ToolResultRepository:
     """Reads and writes for analyzer results."""
