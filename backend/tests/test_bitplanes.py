@@ -103,24 +103,41 @@ def test_sixteen_bit_grayscale_keeps_all_sixteen_bits():
     assert pixels.channels[0].tolist() == [[0xABCD, 0x0001]]
 
 
-def test_sixteen_bit_pixels_that_differ_only_in_the_lowest_bit_stay_different():
-    planes = decompose(gray16([[44084, 44085]]))  # 0xAC34 and 0xAC35
+def test_sixteen_bit_standard_planes_use_the_top_eight_bits():
+    planes = decompose(gray16([[0xAB34, 0xAB35]]))  # differ only in the lowest bit
 
-    assert len(planes) == 16 * 3 + 8
+    assert len(planes) == 32  # the standard set, as issue #161 asks
+    # Bit 7 of the top byte 0xAB (10101011) is 1, bit 2 is 0.
+    assert planes["R_bit7"].all() and not planes["R_bit2"].any()
+    # The standard planes cannot tell the two pixels apart...
+    assert all(plane[0, 0] == plane[0, 1] for plane in planes.values())
+
+
+def test_sixteen_bit_low_bits_keep_what_the_standard_planes_lose():
+    planes = decompose(gray16([[44084, 44085]]), low_bits=True)  # 0xAC34, 0xAC35
+
+    low = {name: plane for name, plane in planes.items() if name.startswith("low/")}
+    assert len(planes) == 32 + 24 and len(low) == 24
     for channel in "RGB":
-        assert planes[f"{channel}_bit0"].tolist() == [[False, True]]
-        for bit in range(1, 16):  # every other plane is the same for both pixels
-            plane = planes[f"{channel}_bit{bit}"]
+        assert low[f"low/{channel}_bit0"].tolist() == [[False, True]]
+        for bit in range(1, 8):  # the other low bits are the same for both
+            plane = low[f"low/{channel}_bit{bit}"]
             assert plane[0, 0] == plane[0, 1], (channel, bit)
 
 
-def test_sixteen_bit_planes_rebuild_the_original_values():
+def test_standard_and_low_planes_together_rebuild_the_16_bit_values():
     values = [[0, 1, 255], [256, 44085, 65535]]
-    planes = decompose(gray16(values))
+    planes = decompose(gray16(values), low_bits=True)
 
-    rebuilt = sum(planes[f"R_bit{bit}"].astype(int) << bit for bit in range(16))
+    high = sum(planes[f"R_bit{bit}"].astype(int) << (bit + 8) for bit in range(8))
+    low = sum(planes[f"low/R_bit{bit}"].astype(int) << bit for bit in range(8))
 
-    assert rebuilt.tolist() == values
+    assert (high + low).tolist() == values
+
+
+def test_eight_bit_images_have_no_extra_low_planes():
+    planes = decompose(known_image(), low_bits=True)
+    assert len(planes) == 32
 
 
 def test_sixteen_bit_png_transparency_is_kept(tmp_path):
@@ -166,22 +183,37 @@ def test_iter_planes_makes_one_plane_at_a_time():
     assert name == "R_bit0" and plane.shape == (2, 3)
 
 
-def test_sixteen_bit_write_creates_61_files(tmp_path):
+def test_sixteen_bit_write_keeps_the_standard_37_and_the_extras_apart(tmp_path):
     result = write_bitplanes(gray16([[44084, 44085]]), tmp_path)
 
-    assert len(result.files) == 56 + 1 + 4
-    assert np.asarray(Image.open(tmp_path / "R_bit0.png")).tolist() == [[False, True]]
+    assert len(result.files) == 37  # exactly what issue #161 specifies
+    assert {p.name for p in tmp_path.glob("*.png")} == set(result.files)
+    assert len(result.extra_files) == 24 + 1
+    assert all(name.startswith("low_bits/") for name in result.extra_files)
+    assert {f"low_bits/{p.name}" for p in (tmp_path / "low_bits").glob("*.png")} == set(
+        result.extra_files
+    )
     assert (result.width, result.height, result.source_mode) == (2, 1, "I;16")
 
 
-def test_sixteen_bit_lsb_view_and_remaps_separate_neighbouring_values(tmp_path):
+def test_sixteen_bit_extra_files_hold_the_lowest_bits(tmp_path):
     write_bitplanes(gray16([[44084, 44085]]), tmp_path)
 
-    lsb = np.asarray(Image.open(tmp_path / "lsb_rgb.png"))
-    remap = np.asarray(Image.open(tmp_path / "remap_1.png"))
+    plane = np.asarray(Image.open(tmp_path / "low_bits" / "R_bit0.png"))
+    lsb = np.asarray(Image.open(tmp_path / "low_bits" / "lsb_rgb.png"))
 
+    assert plane.tolist() == [[False, True]]
     assert lsb[0, 0].tolist() == [0, 0, 0] and lsb[0, 1].tolist() == [255, 255, 255]
-    assert (remap[0, 0] != remap[0, 1]).any()
+    # The standard files of the same image cannot show the difference.
+    standard = np.asarray(Image.open(tmp_path / "R_bit0.png"))
+    assert standard[0, 0] == standard[0, 1]
+
+
+def test_eight_bit_write_has_no_extra_files_or_folder(tmp_path):
+    result = write_bitplanes(known_image(), tmp_path)
+
+    assert result.extra_files == []
+    assert not (tmp_path / "low_bits").exists()
 
 
 def test_write_creates_37_files_and_no_previews_for_a_small_image(tmp_path):

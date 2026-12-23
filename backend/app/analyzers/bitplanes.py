@@ -5,9 +5,13 @@ pixel in one channel is a black-and-white picture called a bit plane. Hidden
 data is often stored in the low planes, so looking at each plane separately
 makes it visible.
 
-8-bit images give 8 planes per channel (32 in all). 16-bit grayscale images keep
-all 16 bits of the colour channels, so the lowest bits survive; alpha stays 8-bit
-(56 planes in all).
+The standard output is what issue #161 asks for: 32 planes (4 channels x 8
+bits), the RGB-LSB view and 4 colour remaps, 37 files for every image.
+
+A 16-bit grayscale image has 8 more low bits per colour channel than the
+standard output can show: the standard planes use its top 8 bits. Those low
+bits are where data is usually hidden, so they are kept as **extra** planes,
+separate from the standard 37 (``low_bits/`` in the output folder).
 
 ``iter_planes`` and ``decompose`` are plain functions with no dependency on
 the analyzer interface. ``write_bitplanes`` saves everything as PNG files.
@@ -47,7 +51,9 @@ class ImageTooLargeError(ValueError):
 class BitPlaneOutput:
     """File names written by ``write_bitplanes``, relative to the output folder."""
 
-    files: list[str] = field(default_factory=list)  # full resolution
+    files: list[str] = field(default_factory=list)  # the standard 37, full size
+    # Only for 16-bit images: the low-bit planes, kept apart from ``files``.
+    extra_files: list[str] = field(default_factory=list)
     previews: list[str] = field(default_factory=list)  # only if the image is huge
     width: int = 0
     height: int = 0
@@ -76,6 +82,16 @@ class Pixels:
 
     def bits(self, index: int) -> int:
         return 8 if index == ALPHA else self.depth
+
+    def standard(self) -> Pixels:
+        """The same image as 8-bit: a 16-bit channel keeps its top 8 bits."""
+        if self.depth == 8:
+            return self
+        shrunk = tuple(
+            (self.channels[i] >> 8).astype(np.uint8) if i < ALPHA else self.channels[i]
+            for i in range(4)
+        )
+        return Pixels(shrunk, 8, self.mode)  # type: ignore[arg-type]
 
 
 def _gray_pixels(
@@ -130,6 +146,7 @@ def iter_planes(pixels: Pixels) -> Iterator[tuple[str, np.ndarray]]:
     """Yield ``("R_bit0", bool array)`` for every plane, one at a time.
 
     Only one plane is alive at once, so memory stays small on large images.
+    For a 16-bit image, call it on ``pixels.standard()`` to get the standard 32.
     """
     for index, name in enumerate(CHANNELS):
         values = pixels.channels[index]
@@ -137,8 +154,27 @@ def iter_planes(pixels: Pixels) -> Iterator[tuple[str, np.ndarray]]:
             yield f"{name}_bit{bit}", ((values >> bit) & 1).astype(bool)
 
 
-def decompose(source: Image.Image | str | Path) -> dict[str, np.ndarray]:
-    """Every plane as ``{"R_bit0": bool array, ...}``, all in memory at once.
+def iter_low_planes(pixels: Pixels) -> Iterator[tuple[str, np.ndarray]]:
+    """Yield the low 8 bits of a 16-bit image: ``("R_bit0", ...)`` to ``("B_bit7", ...)``.
+
+    The number is the bit of the original 16-bit value, so ``R_bit0`` is its
+    very lowest bit. Nothing is yielded for an 8-bit image.
+    """
+    if pixels.depth != 16:
+        return
+    for index in range(3):  # alpha is only ever 8-bit
+        values = pixels.channels[index]
+        for bit in range(8):
+            yield f"{CHANNELS[index]}_bit{bit}", ((values >> bit) & 1).astype(bool)
+
+
+def decompose(
+    source: Image.Image | str | Path, *, low_bits: bool = False
+) -> dict[str, np.ndarray]:
+    """The standard 32 planes as ``{"R_bit0": bool array, ...}``, all in memory.
+
+    ``low_bits=True`` adds the extra low planes of a 16-bit image, under the
+    names ``"low/R_bit0"`` to ``"low/B_bit7"``.
 
     Only for small images (up to ``DECOMPOSE_MAX_PIXELS``). Use ``iter_planes`` or
     ``write_bitplanes`` for bigger ones.
@@ -150,7 +186,10 @@ def decompose(source: Image.Image | str | Path) -> dict[str, np.ndarray]:
             f"{error}; decompose() holds every plane in memory, "
             "use iter_planes() or write_bitplanes() for big images"
         ) from None
-    return dict(iter_planes(pixels))
+    planes = dict(iter_planes(pixels.standard()))
+    if low_bits:
+        planes.update({f"low/{n}": plane for n, plane in iter_low_planes(pixels)})
+    return planes
 
 
 def plane_to_image(plane: np.ndarray) -> Image.Image:
@@ -172,19 +211,16 @@ def lsb_view(pixels: Pixels) -> Image.Image:
 
 
 def random_remap(pixels: Pixels, seed: int) -> Image.Image:
-    """Give every R, G and B value a random new value (a seeded shuffle).
+    """Give every R, G and B value a random new value (a seeded shuffle of 0..255).
 
     Colours that differ by 1 get completely different results, so near-identical
-    hidden colours stand out. 16-bit values are shuffled over 0..65535 and shown
-    with the top 8 bits of the result. Alpha is ignored.
+    hidden colours stand out. Alpha is ignored.
     """
     rng = np.random.default_rng(seed)
     bands = []
     for i in range(3):
-        # uint8 / uint16 table, so the remapped array is not 8 bytes per pixel
-        table = rng.permutation(1 << pixels.depth).astype(pixels.channels[i].dtype)
-        remapped = table[pixels.channels[i]] >> (pixels.depth - 8)
-        bands.append(Image.fromarray(remapped.astype(np.uint8), "L"))
+        table = rng.permutation(256).astype(np.uint8)
+        bands.append(Image.fromarray(table[pixels.channels[i]], "L"))
     return Image.merge("RGB", bands)
 
 
@@ -204,19 +240,21 @@ def write_bitplanes(
     *,
     preview_limit: int = PREVIEW_LIMIT,
 ) -> BitPlaneOutput:
-    """Write every plane, the RGB-LSB view and 4 colour remaps as PNG files.
+    """Write the standard 37 PNG files: 32 planes, the RGB-LSB view, 4 colour remaps.
 
-    That is 32 planes for 8-bit images and 56 for 16-bit grayscale, plus 5 more
-    files. Full-resolution files go in ``out_dir``. If the longest side is above
+    Full-resolution files go in ``out_dir``. If the longest side is above
     ``preview_limit``, smaller copies with the same names go in ``out_dir/previews``.
+
+    A 16-bit image also gets 25 extra files in ``out_dir/low_bits`` (24 low
+    planes and the view of its true lowest bits). They are listed in
+    ``extra_files``, never in ``files``, and have no previews.
     """
-    pixels = open_pixels(source)
+    full = open_pixels(source)
+    pixels = full.standard()  # the standard output is always 8-bit
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    result = BitPlaneOutput(
-        width=pixels.width, height=pixels.height, source_mode=pixels.mode
-    )
-    shrink = max(pixels.width, pixels.height) > preview_limit
+    result = BitPlaneOutput(width=full.width, height=full.height, source_mode=full.mode)
+    shrink = max(full.width, full.height) > preview_limit
     if shrink:
         (out / "previews").mkdir(exist_ok=True)
 
@@ -237,4 +275,13 @@ def write_bitplanes(
     save("lsb_rgb", lsb_view(pixels))
     for number, seed in enumerate(REMAP_SEEDS, start=1):
         save(f"remap_{number}", random_remap(pixels, seed))
+
+    if full.depth == 16:
+        extra = out / "low_bits"
+        extra.mkdir(exist_ok=True)
+        for name, plane in iter_low_planes(full):
+            plane_to_image(plane).save(extra / f"{name}.png", compress_level=1)
+            result.extra_files.append(f"low_bits/{name}.png")
+        lsb_view(full).save(extra / "lsb_rgb.png", compress_level=1)
+        result.extra_files.append("low_bits/lsb_rgb.png")
     return result
