@@ -1,9 +1,13 @@
 """Bit-plane decomposition of an image.
 
-Every colour channel (R, G, B, A) holds 8 bits per pixel. Bit ``n`` of every
+Every colour channel (R, G, B, A) is split into bit planes. Bit ``n`` of every
 pixel in one channel is a black-and-white picture called a bit plane. Hidden
 data is often stored in the low planes, so looking at each plane separately
 makes it visible.
+
+8-bit images give 8 planes per channel (32 in all). 16-bit grayscale images keep
+all 16 bits of the colour channels, so the lowest bits survive; alpha stays 8-bit
+(56 planes in all).
 
 ``iter_planes`` and ``decompose`` are plain functions with no dependency on
 the analyzer interface. ``write_bitplanes`` saves everything as PNG files.
@@ -19,7 +23,7 @@ import numpy as np
 from PIL import Image
 
 CHANNELS = ("R", "G", "B", "A")
-BITS = range(8)
+ALPHA = 3
 # Seeds of the colour remaps. Fixed, so the same image gives the same files.
 REMAP_SEEDS = (1, 2, 3, 4)
 # Previews are shrunk when the longest side is above this many pixels.
@@ -27,12 +31,16 @@ PREVIEW_LIMIT = 4096
 # Refuse larger images. Measured use is about 19 bytes per pixel (30 MP RGB: 576 MB),
 # so this limit keeps the worst case near 1.3 GB.
 MAX_PIXELS = 70_000_000
+# decompose() keeps every plane in memory at once: 1 byte per pixel per plane, so
+# 4 MP is about 130 MB for 32 planes (225 MB for 56). Bigger images must use
+# iter_planes() or write_bitplanes(), which make one plane at a time.
+DECOMPOSE_MAX_PIXELS = 4_000_000
 
 _SIXTEEN_BIT_MODES = {"I;16", "I;16L", "I;16B", "I;16N"}
 
 
 class ImageTooLargeError(ValueError):
-    """The image has more pixels than ``MAX_PIXELS``."""
+    """The image has more pixels than the limit allows."""
 
 
 @dataclass
@@ -46,54 +54,103 @@ class BitPlaneOutput:
     source_mode: str = ""
 
 
-def open_rgba(source: Image.Image | str | Path) -> tuple[Image.Image, str]:
-    """Return the image as 8-bit RGBA and the mode it had before.
+@dataclass
+class Pixels:
+    """The four channels (R, G, B, A) of an image as arrays.
 
-    Palette and transparency are resolved by Pillow. 16-bit data keeps its
-    top 8 bits, which are the ones a bit-plane view cares about.
+    ``depth`` is the number of bits in R, G and B: 8, or 16 for 16-bit grayscale.
+    Alpha always has 8 bits.
+    """
+
+    channels: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    depth: int
+    mode: str
+
+    @property
+    def width(self) -> int:
+        return self.channels[0].shape[1]
+
+    @property
+    def height(self) -> int:
+        return self.channels[0].shape[0]
+
+    def bits(self, index: int) -> int:
+        return 8 if index == ALPHA else self.depth
+
+
+def _gray_pixels(
+    values: np.ndarray, depth: int, mode: str, transparency: object
+) -> Pixels:
+    """Grayscale values copied to R, G and B. A PNG can mark one gray value as
+    transparent (``info["transparency"]``); that has to be applied to the original
+    values, before anything is shifted or converted."""
+    if isinstance(transparency, int):
+        alpha = np.where(values == transparency, 0, 255).astype(np.uint8)
+    else:
+        alpha = np.full(values.shape, 255, dtype=np.uint8)
+    return Pixels((values, values, values, alpha), depth, mode)
+
+
+def open_pixels(
+    source: Image.Image | str | Path, max_pixels: int | None = None
+) -> Pixels:
+    """Read an image as channel arrays, keeping all 16 bits of 16-bit grayscale.
+
+    Palette and transparency are resolved by Pillow for the 8-bit modes. The size
+    is checked before the pixels are loaded.
     """
     image = source if isinstance(source, Image.Image) else Image.open(source)
+    max_pixels = MAX_PIXELS if max_pixels is None else max_pixels
     width, height = image.size
-    if width * height > MAX_PIXELS:
+    if width * height > max_pixels:
         raise ImageTooLargeError(
-            f"{width}x{height} is above the limit of {MAX_PIXELS} pixels"
+            f"{width}x{height} is above the limit of {max_pixels} pixels"
         )
     mode = image.mode
+    transparency = image.info.get("transparency")
     image.load()
     if mode in _SIXTEEN_BIT_MODES:
-        image = Image.fromarray((np.asarray(image) >> 8).astype(np.uint8), "L")
-    elif mode == "I":  # 32-bit integers, used for some 16-bit grayscale files
+        return _gray_pixels(np.asarray(image).astype(np.uint16), 16, mode, transparency)
+    if mode == "I":  # 32-bit integers, used for some 16-bit grayscale files
         data = np.asarray(image)
-        shift = 8 if data.max(initial=0) > 255 else 0
-        image = Image.fromarray(np.clip(data >> shift, 0, 255).astype(np.uint8), "L")
-    elif mode == "F":
+        if data.max(initial=0) > 255:
+            values = np.clip(data, 0, 65535).astype(np.uint16)
+            return _gray_pixels(values, 16, mode, transparency)
+        return _gray_pixels(data.astype(np.uint8), 8, mode, transparency)
+    if mode == "F":
         data = np.asarray(image)
         peak = float(data.max(initial=0)) or 1.0
-        image = Image.fromarray(
-            (np.clip(data, 0, None) / peak * 255).astype(np.uint8), "L"
-        )
-    return image.convert("RGBA"), mode
+        values = (np.clip(data, 0, None) / peak * 255).astype(np.uint8)
+        return _gray_pixels(values, 8, mode, None)
+    rgba = np.asarray(image.convert("RGBA"))
+    return Pixels(tuple(rgba[..., i] for i in range(4)), 8, mode)  # type: ignore[arg-type]
 
 
-def _channel(rgba: Image.Image, index: int) -> np.ndarray:
-    return np.asarray(rgba.getchannel(index))
-
-
-def iter_planes(rgba: Image.Image) -> Iterator[tuple[str, np.ndarray]]:
-    """Yield ``("R_bit0", bool array)`` for all 32 planes, one at a time.
+def iter_planes(pixels: Pixels) -> Iterator[tuple[str, np.ndarray]]:
+    """Yield ``("R_bit0", bool array)`` for every plane, one at a time.
 
     Only one plane is alive at once, so memory stays small on large images.
     """
     for index, name in enumerate(CHANNELS):
-        values = _channel(rgba, index)
-        for bit in BITS:
+        values = pixels.channels[index]
+        for bit in range(pixels.bits(index)):
             yield f"{name}_bit{bit}", ((values >> bit) & 1).astype(bool)
 
 
 def decompose(source: Image.Image | str | Path) -> dict[str, np.ndarray]:
-    """All 32 planes as ``{"R_bit0": bool array, ...}``. Meant for small images."""
-    rgba, _ = open_rgba(source)
-    return dict(iter_planes(rgba))
+    """Every plane as ``{"R_bit0": bool array, ...}``, all in memory at once.
+
+    Only for small images (up to ``DECOMPOSE_MAX_PIXELS``). Use ``iter_planes`` or
+    ``write_bitplanes`` for bigger ones.
+    """
+    try:
+        pixels = open_pixels(source, max_pixels=DECOMPOSE_MAX_PIXELS)
+    except ImageTooLargeError as error:
+        raise ImageTooLargeError(
+            f"{error}; decompose() holds every plane in memory, "
+            "use iter_planes() or write_bitplanes() for big images"
+        ) from None
+    return dict(iter_planes(pixels))
 
 
 def plane_to_image(plane: np.ndarray) -> Image.Image:
@@ -105,23 +162,29 @@ def plane_to_image(plane: np.ndarray) -> Image.Image:
     return Image.frombytes("1", (width, height), packed.tobytes())
 
 
-def lsb_view(rgba: Image.Image) -> Image.Image:
+def lsb_view(pixels: Pixels) -> Image.Image:
     """Bit 0 of R, G and B shown as one colour image (each bit is 0 or 255)."""
     bands = [
-        Image.fromarray(((_channel(rgba, i) & 1) * 255).astype(np.uint8), "L")
+        Image.fromarray(((pixels.channels[i] & 1) * 255).astype(np.uint8), "L")
         for i in range(3)
     ]
     return Image.merge("RGB", bands)
 
 
-def random_remap(rgba: Image.Image, seed: int) -> Image.Image:
-    """Give every R, G and B value a random new value (a seeded shuffle of 0..255).
+def random_remap(pixels: Pixels, seed: int) -> Image.Image:
+    """Give every R, G and B value a random new value (a seeded shuffle).
 
     Colours that differ by 1 get completely different results, so near-identical
-    hidden colours stand out. Alpha is ignored.
+    hidden colours stand out. 16-bit values are shuffled over 0..65535 and shown
+    with the top 8 bits of the result. Alpha is ignored.
     """
     rng = np.random.default_rng(seed)
-    bands = [rgba.getchannel(i).point(rng.permutation(256).tolist()) for i in range(3)]
+    bands = []
+    for i in range(3):
+        # uint8 / uint16 table, so the remapped array is not 8 bytes per pixel
+        table = rng.permutation(1 << pixels.depth).astype(pixels.channels[i].dtype)
+        remapped = table[pixels.channels[i]] >> (pixels.depth - 8)
+        bands.append(Image.fromarray(remapped.astype(np.uint8), "L"))
     return Image.merge("RGB", bands)
 
 
@@ -141,16 +204,19 @@ def write_bitplanes(
     *,
     preview_limit: int = PREVIEW_LIMIT,
 ) -> BitPlaneOutput:
-    """Write 32 planes, the RGB-LSB view and 4 colour remaps as PNG files.
+    """Write every plane, the RGB-LSB view and 4 colour remaps as PNG files.
 
-    Full-resolution files go in ``out_dir``. If the longest side is above
+    That is 32 planes for 8-bit images and 56 for 16-bit grayscale, plus 5 more
+    files. Full-resolution files go in ``out_dir``. If the longest side is above
     ``preview_limit``, smaller copies with the same names go in ``out_dir/previews``.
     """
-    rgba, mode = open_rgba(source)
+    pixels = open_pixels(source)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    result = BitPlaneOutput(width=rgba.width, height=rgba.height, source_mode=mode)
-    shrink = max(rgba.size) > preview_limit
+    result = BitPlaneOutput(
+        width=pixels.width, height=pixels.height, source_mode=pixels.mode
+    )
+    shrink = max(pixels.width, pixels.height) > preview_limit
     if shrink:
         (out / "previews").mkdir(exist_ok=True)
 
@@ -166,9 +232,9 @@ def write_bitplanes(
             )
             result.previews.append(f"previews/{file_name}")
 
-    for name, plane in iter_planes(rgba):
+    for name, plane in iter_planes(pixels):
         save(name, plane_to_image(plane))
-    save("lsb_rgb", lsb_view(rgba))
+    save("lsb_rgb", lsb_view(pixels))
     for number, seed in enumerate(REMAP_SEEDS, start=1):
-        save(f"remap_{number}", random_remap(rgba, seed))
+        save(f"remap_{number}", random_remap(pixels, seed))
     return result

@@ -7,7 +7,7 @@ from app.analyzers.bitplanes import (
     CHANNELS,
     ImageTooLargeError,
     decompose,
-    open_rgba,
+    open_pixels,
     random_remap,
     write_bitplanes,
 )
@@ -91,11 +91,97 @@ def test_grayscale_is_copied_to_all_three_colour_channels():
         assert planes[f"{channel}_bit7"].all()
 
 
-def test_sixteen_bit_grayscale_keeps_the_top_eight_bits():
-    data = np.array([[0xABCD, 0x0001]], dtype=np.uint16)
-    rgba, mode = open_rgba(Image.fromarray(data))
-    assert mode == "I;16"
-    assert np.asarray(rgba.getchannel(0)).tolist() == [[0xAB, 0x00]]
+def gray16(values) -> Image.Image:
+    """A 16-bit grayscale PNG that went through a file, so its metadata is real."""
+    return Image.fromarray(np.array(values, dtype=np.uint16))
+
+
+def test_sixteen_bit_grayscale_keeps_all_sixteen_bits():
+    pixels = open_pixels(gray16([[0xABCD, 0x0001]]))
+
+    assert pixels.mode == "I;16" and pixels.depth == 16
+    assert pixels.channels[0].tolist() == [[0xABCD, 0x0001]]
+
+
+def test_sixteen_bit_pixels_that_differ_only_in_the_lowest_bit_stay_different():
+    planes = decompose(gray16([[44084, 44085]]))  # 0xAC34 and 0xAC35
+
+    assert len(planes) == 16 * 3 + 8
+    for channel in "RGB":
+        assert planes[f"{channel}_bit0"].tolist() == [[False, True]]
+        for bit in range(1, 16):  # every other plane is the same for both pixels
+            plane = planes[f"{channel}_bit{bit}"]
+            assert plane[0, 0] == plane[0, 1], (channel, bit)
+
+
+def test_sixteen_bit_planes_rebuild_the_original_values():
+    values = [[0, 1, 255], [256, 44085, 65535]]
+    planes = decompose(gray16(values))
+
+    rebuilt = sum(planes[f"R_bit{bit}"].astype(int) << bit for bit in range(16))
+
+    assert rebuilt.tolist() == values
+
+
+def test_sixteen_bit_png_transparency_is_kept(tmp_path):
+    path = tmp_path / "gray16.png"
+    gray16([[0, 40000]]).save(path, transparency=0)
+
+    planes = decompose(path)  # read from disk, so info["transparency"] is set
+
+    assert open_pixels(path).channels[3].tolist() == [[0, 255]]
+    assert not planes["A_bit7"][0, 0] and planes["A_bit7"][0, 1]
+    assert not planes["A_bit0"][0, 0] and planes["A_bit0"][0, 1]
+
+
+def test_sixteen_bit_without_transparency_is_fully_opaque():
+    planes = decompose(gray16([[0, 40000]]))
+    assert all(planes[f"A_bit{bit}"].all() for bit in range(8))
+
+
+def test_eight_bit_grayscale_transparency_is_kept():
+    image = Image.fromarray(np.array([[7, 9]], dtype=np.uint8), "L")
+    image.info["transparency"] = 7
+
+    assert open_pixels(image).channels[3].tolist() == [[0, 255]]
+
+
+def test_decompose_refuses_big_images_but_the_lazy_writer_does_not(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(bitplanes, "DECOMPOSE_MAX_PIXELS", 10)
+    image = Image.new("RGB", (4, 4), (9, 9, 9))
+
+    with pytest.raises(ImageTooLargeError, match="iter_planes"):
+        decompose(image)
+
+    assert len(write_bitplanes(image, tmp_path).files) == 37
+
+
+def test_iter_planes_makes_one_plane_at_a_time():
+    planes = bitplanes.iter_planes(open_pixels(known_image()))
+
+    name, plane = next(planes)
+
+    assert name == "R_bit0" and plane.shape == (2, 3)
+
+
+def test_sixteen_bit_write_creates_61_files(tmp_path):
+    result = write_bitplanes(gray16([[44084, 44085]]), tmp_path)
+
+    assert len(result.files) == 56 + 1 + 4
+    assert np.asarray(Image.open(tmp_path / "R_bit0.png")).tolist() == [[False, True]]
+    assert (result.width, result.height, result.source_mode) == (2, 1, "I;16")
+
+
+def test_sixteen_bit_lsb_view_and_remaps_separate_neighbouring_values(tmp_path):
+    write_bitplanes(gray16([[44084, 44085]]), tmp_path)
+
+    lsb = np.asarray(Image.open(tmp_path / "lsb_rgb.png"))
+    remap = np.asarray(Image.open(tmp_path / "remap_1.png"))
+
+    assert lsb[0, 0].tolist() == [0, 0, 0] and lsb[0, 1].tolist() == [255, 255, 255]
+    assert (remap[0, 0] != remap[0, 1]).any()
 
 
 def test_write_creates_37_files_and_no_previews_for_a_small_image(tmp_path):
@@ -131,9 +217,7 @@ def test_lsb_view_shows_bit_zero_of_red_green_blue(tmp_path):
 
 
 def test_remaps_are_seeded_and_separate_neighbouring_values():
-    ramp = Image.fromarray(np.array([[100, 101]] * 2, dtype=np.uint8), "L").convert(
-        "RGBA"
-    )
+    ramp = open_pixels(Image.fromarray(np.array([[100, 101]] * 2, dtype=np.uint8), "L"))
 
     first = np.asarray(random_remap(ramp, seed=1))
     again = np.asarray(random_remap(ramp, seed=1))
