@@ -325,3 +325,148 @@ def test_bitplane_analyzer_skips_non_images_and_reports_bad_files(tmp_path):
     assert BitPlaneAnalyzer().run(ctx).status == "error"
     text = AnalyzerContext(file_path=bad, result_dir=tmp_path, mime="text/plain")
     assert BitPlaneAnalyzer().skip_reason(text) is not None
+
+
+# --- staged writes: interrupted reruns and rollback -------------------------
+
+
+def _first_run(tmp_path, size=16):
+    out = tmp_path / "out"
+    write_bitplanes(Image.new("RGB", (size, size), (9, 9, 9)), out)
+    return out
+
+
+def _snapshot(folder):
+    """Every file under ``folder`` with its size, to compare before and after."""
+    return {
+        str(p.relative_to(folder)): (Image.open(p).size, p.stat().st_size)
+        for p in sorted(folder.rglob("*.png"))
+    }
+
+
+def _fail_after(monkeypatch, saves):
+    """Make the Nth PNG save raise, like a disk error or a killed run half way."""
+    real_save = Image.Image.save
+    count = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        count["n"] += 1
+        if count["n"] > saves:
+            raise OSError("simulated failure while encoding")
+        return real_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", flaky)
+
+
+def _leftovers(tmp_path):
+    return sorted(p.name for p in tmp_path.iterdir() if p.name != "out")
+
+
+def test_interrupted_rerun_keeps_the_previous_results_untouched(monkeypatch, tmp_path):
+    out = _first_run(tmp_path, size=16)
+    before = _snapshot(out)
+    _fail_after(monkeypatch, saves=10)
+
+    with pytest.raises(OSError):
+        write_bitplanes(Image.new("RGB", (32, 32), (200, 1, 1)), out)
+
+    assert _snapshot(out) == before  # still all 37 old 16x16 files, nothing new
+    assert {size for size, _ in before.values()} == {(16, 16)}
+    assert _leftovers(tmp_path) == []  # staging folder is cleaned up
+
+
+def test_interrupted_first_run_leaves_no_output_folder(monkeypatch, tmp_path):
+    _fail_after(monkeypatch, saves=5)
+
+    with pytest.raises(OSError):
+        write_bitplanes(Image.new("RGB", (16, 16)), tmp_path / "out")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_keyboard_interrupt_also_cleans_up(monkeypatch, tmp_path):
+    out = _first_run(tmp_path)
+    before = _snapshot(out)
+    real_save = Image.Image.save
+
+    def interrupted(self, *args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Image.Image, "save", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        write_bitplanes(Image.new("RGB", (32, 32)), out)
+    monkeypatch.setattr(Image.Image, "save", real_save)
+
+    assert _snapshot(out) == before
+    assert _leftovers(tmp_path) == []
+
+
+def test_failed_publish_rolls_back_to_the_previous_results(monkeypatch, tmp_path):
+    out = _first_run(tmp_path)
+    before = _snapshot(out)
+    real_rename = bitplanes.os.rename
+
+    def fail_when_publishing(src, dst):
+        if ".staging-" in str(src):  # moving the new run into place
+            raise OSError("simulated failure while publishing")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(bitplanes.os, "rename", fail_when_publishing)
+    with pytest.raises(OSError):
+        write_bitplanes(Image.new("RGB", (32, 32)), out)
+
+    assert _snapshot(out) == before  # the old results were moved back
+    assert _leftovers(tmp_path) == []
+
+
+def test_successful_rerun_replaces_everything_with_no_old_files_left(tmp_path):
+    out = tmp_path / "out"
+    write_bitplanes(Image.new("I;16", (16, 16), 4660), out)  # 16-bit: has low_bits/
+    assert (out / "low_bits").is_dir()
+
+    write_bitplanes(Image.new("RGB", (32, 32), (1, 2, 3)), out)  # 8-bit: has none
+
+    assert not (out / "low_bits").exists()
+    snapshot = _snapshot(out)
+    assert len(snapshot) == 37
+    assert {size for size, _ in snapshot.values()} == {(32, 32)}
+    assert _leftovers(tmp_path) == []
+
+
+def test_stale_staging_folders_from_a_killed_run_are_removed(tmp_path):
+    stale = tmp_path / ".out.staging-dead"
+    stale.mkdir()
+    (stale / "R_bit0.png").write_bytes(b"half written")
+    old_backup = tmp_path / ".out.backup-dead"
+    old_backup.mkdir()
+
+    write_bitplanes(Image.new("RGB", (8, 8)), tmp_path / "out")
+
+    assert _leftovers(tmp_path) == []
+
+
+def test_analyzer_reports_an_error_and_keeps_old_results_on_interruption(
+    monkeypatch, tmp_path
+):
+    from app.analyzers.base import AnalyzerContext
+    from app.analyzers.bitplanes import OUTPUT_FOLDER, BitPlaneAnalyzer
+
+    result_dir = tmp_path / "result"
+    result_dir.mkdir()
+    small, big = tmp_path / "small.png", tmp_path / "big.png"
+    Image.new("RGB", (16, 16), (5, 5, 5)).save(small)
+    Image.new("RGB", (32, 32), (6, 6, 6)).save(big)
+    first = BitPlaneAnalyzer().run(
+        AnalyzerContext(file_path=small, result_dir=result_dir, mime="image/png")
+    )
+    assert first.status == "nothing"
+    before = _snapshot(result_dir / OUTPUT_FOLDER)
+
+    _fail_after(monkeypatch, saves=7)
+    second = BitPlaneAnalyzer().run(
+        AnalyzerContext(file_path=big, result_dir=result_dir, mime="image/png")
+    )
+
+    assert second.status == "error"
+    assert _snapshot(result_dir / OUTPUT_FOLDER) == before
+    assert sorted(p.name for p in result_dir.iterdir()) == [OUTPUT_FOLDER]

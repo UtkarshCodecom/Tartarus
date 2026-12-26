@@ -21,7 +21,11 @@ contract (``BaseAnalyzer``), so the worker runs it like any other analyzer.
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,13 +41,20 @@ ALPHA = 3
 REMAP_SEEDS = (1, 2, 3, 4)
 # Previews are shrunk when the longest side is above this many pixels.
 PREVIEW_LIMIT = 4096
-# Refuse larger images. Measured use is about 19 bytes per pixel (30 MP RGB: 576 MB),
-# so this limit keeps the worst case near 1.3 GB.
+# Refuse larger images. Measured through run_analyzer() on random-noise RGB PNGs
+# (the worst case for encoding): peak RSS of the worker was 365 MB at 15 MP,
+# 671 MB at 30 MP and 1633 MB at 70 MP, which is 23.5 to 25.5 bytes per pixel. The
+# run took 5.8 s, 8.6 s and 18.9 s. 70 MP keeps the worst case under 1.7 GB and
+# under a third of the 60 s analyzer timeout on the machine it was measured on.
 MAX_PIXELS = 70_000_000
 # decompose() keeps every plane in memory at once: 1 byte per pixel per plane, so
 # 4 MP is about 130 MB for 32 planes (225 MB for 56). Bigger images must use
 # iter_planes() or write_bitplanes(), which make one plane at a time.
 DECOMPOSE_MAX_PIXELS = 4_000_000
+
+# Names of the temporary folders ``write_bitplanes`` puts beside the output folder.
+_STAGING_PREFIX = ".%s.staging-"
+_BACKUP_PREFIX = ".%s.backup-"
 
 _SIXTEEN_BIT_MODES = {"I;16", "I;16L", "I;16B", "I;16N"}
 
@@ -239,7 +250,7 @@ def _preview(image: Image.Image, limit: int) -> Image.Image:
     )
 
 
-def write_bitplanes(
+def _write_into(
     source: Image.Image | str | Path,
     out_dir: str | Path,
     *,
@@ -253,6 +264,9 @@ def write_bitplanes(
     A 16-bit image also gets 25 extra files in ``out_dir/low_bits`` (24 low
     planes and the view of its true lowest bits). They are listed in
     ``extra_files``, never in ``files``, and have no previews.
+
+    This writes straight into ``out_dir``. Use ``write_bitplanes`` for a run that
+    cannot leave a half-written folder behind.
     """
     full = open_pixels(source)
     pixels = full.standard()  # the standard output is always 8-bit
@@ -292,6 +306,67 @@ def write_bitplanes(
     return result
 
 
+def _remove_stale(parent: Path, prefix: str) -> None:
+    """Delete staging or backup folders that an earlier killed run left behind."""
+    for stale in parent.glob(f"{prefix}*"):
+        shutil.rmtree(stale, ignore_errors=True)
+
+
+def _publish(staging: Path, final: Path) -> None:
+    """Swap ``staging`` in as ``final``. The old ``final`` is put back if that fails.
+
+    Two renames are needed because a folder cannot be renamed over a folder that
+    has files in it. Between them ``final`` briefly does not exist; the old results
+    stay in a backup folder until the new ones are in place.
+    """
+    backup = None
+    if final.exists():
+        backup = Path(
+            tempfile.mkdtemp(dir=final.parent, prefix=_BACKUP_PREFIX % final.name)
+        )
+        backup.rmdir()  # only the unique name is needed
+        os.rename(final, backup)
+    try:
+        os.rename(staging, final)
+    except BaseException:
+        if backup is not None:
+            with suppress(OSError):
+                os.rename(backup, final)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def write_bitplanes(
+    source: Image.Image | str | Path,
+    out_dir: str | Path,
+    *,
+    preview_limit: int = PREVIEW_LIMIT,
+) -> BitPlaneOutput:
+    """Write the standard 37 PNG files (see ``_write_into``) all-or-nothing.
+
+    The run is written to its own staging folder beside ``out_dir``. Only when every
+    file is saved is it moved to ``out_dir``, replacing the previous results. If
+    anything fails or the run is interrupted, the staging folder is deleted and the
+    previous results in ``out_dir`` are left exactly as they were: an old and a new
+    run are never mixed.
+    """
+    final = Path(out_dir)
+    final.parent.mkdir(parents=True, exist_ok=True)
+    _remove_stale(final.parent, _STAGING_PREFIX % final.name)
+    _remove_stale(final.parent, _BACKUP_PREFIX % final.name)
+    staging = Path(
+        tempfile.mkdtemp(dir=final.parent, prefix=_STAGING_PREFIX % final.name)
+    )
+    try:
+        result = _write_into(source, staging, preview_limit=preview_limit)
+        _publish(staging, final)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return result
+
+
 OUTPUT_FOLDER = "bitplanes"
 
 
@@ -312,7 +387,8 @@ class BitPlaneAnalyzer(BaseAnalyzer):
             return AnalyzerResult(status="error", summary=str(exc)[:500])
         except (OSError, ValueError):
             return AnalyzerResult(
-                status="error", summary="Could not read the image to split its bit planes"
+                status="error",
+                summary="Could not read the image to split its bit planes",
             )
 
         names = [*written.files, *written.extra_files, *written.previews]
