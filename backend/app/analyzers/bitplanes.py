@@ -13,8 +13,10 @@ standard output can show: the standard planes use its top 8 bits. Those low
 bits are where data is usually hidden, so they are kept as **extra** planes,
 separate from the standard 37 (``low_bits/`` in the output folder).
 
-``iter_planes`` and ``decompose`` are plain functions with no dependency on
-the analyzer interface. ``write_bitplanes`` saves everything as PNG files.
+``iter_planes`` and ``decompose`` are plain functions that do not use the
+analyzer interface. ``write_bitplanes`` saves everything as PNG files.
+``BitPlaneAnalyzer`` at the end of the file plugs the engine into the analyzer
+contract (``BaseAnalyzer``), so the worker runs it like any other analyzer.
 """
 
 from __future__ import annotations
@@ -25,6 +27,9 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+from app.analyzers.base import AnalyzerContext, AnalyzerResult, BaseAnalyzer
+from app.analyzers.registry import register_analyzer
 
 CHANNELS = ("R", "G", "B", "A")
 ALPHA = 3
@@ -285,3 +290,50 @@ def write_bitplanes(
         lsb_view(full).save(extra / "lsb_rgb.png", compress_level=1)
         result.extra_files.append("low_bits/lsb_rgb.png")
     return result
+
+
+OUTPUT_FOLDER = "bitplanes"
+
+
+@register_analyzer
+class BitPlaneAnalyzer(BaseAnalyzer):
+    """Write every bit plane of the uploaded image as a PNG for the viewer."""
+
+    name = "bitplanes"
+    label = "Bit Planes"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 60.0
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        out_dir = ctx.result_dir / OUTPUT_FOLDER
+        try:
+            written = write_bitplanes(ctx.file_path, out_dir)
+        except ImageTooLargeError as exc:
+            return AnalyzerResult(status="error", summary=str(exc)[:500])
+        except (OSError, ValueError):
+            return AnalyzerResult(
+                status="error", summary="Could not read the image to split its bit planes"
+            )
+
+        names = [*written.files, *written.extra_files, *written.previews]
+        files = [f"{OUTPUT_FOLDER}/{name}" for name in names]
+        summary = f"Wrote {len(written.files)} bit-plane images"
+        if written.extra_files:
+            summary += f" and {len(written.extra_files)} extra low-bit images"
+        return AnalyzerResult(
+            status="nothing",
+            summary=summary,
+            output=(
+                f"Image: {written.width}x{written.height}, mode {written.source_mode}\n"
+                f"Files are in the '{OUTPUT_FOLDER}' folder of the result.\n"
+            ),
+            files=files,
+            meta={
+                "width": written.width,
+                "height": written.height,
+                "source_mode": written.source_mode,
+                "standard_files": len(written.files),
+                "extra_files": len(written.extra_files),
+                "previews": len(written.previews),
+            },
+        )

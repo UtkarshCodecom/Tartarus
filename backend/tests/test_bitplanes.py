@@ -287,3 +287,41 @@ def test_reads_a_png_from_disk(tmp_path):
         [True, True, False],
         [False, True, True],
     ]  # 255, 3, 32 / 0, 255, 15
+
+
+# --- analyzer contract (issue #159) ---------------------------------------
+
+
+def test_bitplane_analyzer_follows_the_contract(tmp_path):
+    from app.analyzers.base import AnalyzerContext
+    from app.analyzers.bitplanes import BitPlaneAnalyzer
+    from app.analyzers.registry import discover_analyzers
+
+    image = tmp_path / "in.png"
+    Image.fromarray(
+        np.random.default_rng(0).integers(0, 256, (16, 16, 3), dtype=np.uint8)
+    ).save(image)
+    result_dir = tmp_path / "result"
+    result_dir.mkdir()
+    ctx = AnalyzerContext(file_path=image, result_dir=result_dir, mime="image/png")
+
+    analyzer = BitPlaneAnalyzer()
+    assert analyzer.skip_reason(ctx) is None
+    result = analyzer.run(ctx)
+
+    assert result.status == "nothing"
+    assert len(result.files) == 37
+    assert all((result_dir / name).is_file() for name in result.files)
+    assert "bitplanes" in {a.name for a in discover_analyzers()}
+
+
+def test_bitplane_analyzer_skips_non_images_and_reports_bad_files(tmp_path):
+    from app.analyzers.base import AnalyzerContext
+    from app.analyzers.bitplanes import BitPlaneAnalyzer
+
+    bad = tmp_path / "bad.png"
+    bad.write_bytes(b"not an image")
+    ctx = AnalyzerContext(file_path=bad, result_dir=tmp_path, mime="image/png")
+    assert BitPlaneAnalyzer().run(ctx).status == "error"
+    text = AnalyzerContext(file_path=bad, result_dir=tmp_path, mime="text/plain")
+    assert BitPlaneAnalyzer().skip_reason(text) is not None
